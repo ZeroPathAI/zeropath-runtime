@@ -1,0 +1,353 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+umask 077
+
+RECORDER=/opt/zeropath/recorder
+SENSOR=/opt/zeropath/zeropath-sensor
+COLLECTOR=/opt/zeropath/collector.pyz
+STATE_ROOT=/var/lib/zeropath
+WORKER_PROGRAM=Runner.Worker
+LISTENER_PROGRAM=Runner.Listener
+START_WAIT_TENTHS=20
+STOP_WAIT_TENTHS=50
+WATCH_SECONDS=5
+ABANDONED_START_MINUTES=1
+CAPTURE_FILTER='(udp port 53 or (tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack == 0) or (tcp[((tcp[12:1] & 0xf0) >> 2):1] = 0x16)) and not net 127.0.0.0/8 and not host ::1'
+STAT_STATE=1
+STAT_PARENT=2
+STAT_START_TIME=20
+NO_RECORDING='No recording with this id belongs to this job.'
+USAGE='Usage: recorder start ID WORKSPACE | recorder stop ID | recorder remove ID'
+
+REFUSAL_PRINTED=no
+STARTING_DIR=
+CALLING_WORKER=
+
+refuse() {
+    echo "$1" >&2
+    REFUSAL_PRINTED=yes
+    exit 1
+}
+
+finish() {
+    status=$?
+    trap - EXIT
+    if [ -n "$STARTING_DIR" ]; then
+        discard_recording "$STARTING_DIR" || true
+    fi
+    if [ "$status" -ne 0 ] && [ "$REFUSAL_PRINTED" = no ]; then
+        echo 'The recorder failed.' >&2
+    fi
+    exit "$status"
+}
+
+require_uuid_id() {
+    case $1 in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) refuse 'The recording id must be a lowercase UUID.' ;;
+    esac
+}
+
+require_sudo_caller() {
+    [ "$(id -u)" = 0 ] || refuse 'The recorder runs only through sudo.'
+    case ${SUDO_UID:-} in
+        '' | *[!0-9]*) refuse 'The recorder runs only through sudo.' ;;
+    esac
+    case ${SUDO_GID:-} in
+        '' | *[!0-9]*) refuse 'The recorder runs only through sudo.' ;;
+    esac
+}
+
+require_root_without_sudo() {
+    [ "$(id -u)" = 0 ] && [ -z "${SUDO_UID:-}" ] || refuse 'This command is for the recorder itself.'
+}
+
+stat_value() {
+    sed 's/^.*) //' "/proc/$1/stat" 2> /dev/null | awk -v field="$2" '{print $field}'
+}
+
+process_record() {
+    start_time=$(stat_value "$1" "$STAT_START_TIME")
+    [ -n "$start_time" ] || return 1
+    echo "$1 $start_time"
+}
+
+process_running() {
+    [ "$(stat_value "$1" "$STAT_START_TIME")" = "$2" ] || return 1
+    state=$(stat_value "$1" "$STAT_STATE")
+    [ "$state" != Z ] && [ "$state" != X ]
+}
+
+recorded_process_running() {
+    [ -f "$1" ] || return 1
+    read -r recorded_pid recorded_start < "$1" || return 1
+    process_running "$recorded_pid" "$recorded_start"
+}
+
+signal_recorded_process() {
+    if recorded_process_running "$1"; then
+        read -r recorded_pid recorded_start < "$1"
+        kill "-$2" "$recorded_pid" 2> /dev/null || true
+    fi
+}
+
+program_of() {
+    exe=$(readlink "/proc/$1/exe" 2> /dev/null) || return 0
+    exe=${exe% (deleted)}
+    echo "${exe##*/}"
+}
+
+owner_of() {
+    stat -c %u "/proc/$1" 2> /dev/null
+}
+
+locate_calling_worker() {
+    pid=$$
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+        if [ "$(program_of "$pid")" = "$WORKER_PROGRAM" ] && [ "$(owner_of "$pid")" = "$SUDO_UID" ]; then
+            CALLING_WORKER=$(process_record "$pid") || return 1
+            return 0
+        fi
+        pid=$(stat_value "$pid" "$STAT_PARENT")
+    done
+    return 1
+}
+
+worker_still_alive() {
+    read -r worker_pid worker_start < "$1/worker" || return 1
+    process_running "$worker_pid" "$worker_start"
+}
+
+count_listeners() {
+    find /proc -mindepth 2 -maxdepth 2 -name exe \
+        \( -lname "*/$LISTENER_PROGRAM" -o -lname "*/$LISTENER_PROGRAM (deleted)" \) 2> /dev/null | wc -l
+}
+
+scope_of_machine() {
+    if [ "$(count_listeners)" = 1 ]; then
+        echo job-and-containers
+    else
+        echo job
+    fi
+}
+
+scope_of_recording() {
+    if [ "$(cat "$1/scope")" = job ]; then
+        echo job
+    else
+        scope_of_machine
+    fi
+}
+
+recording_dir_of() {
+    echo "$STATE_ROOT/$1"
+}
+
+refuse_unless_owner() {
+    [ -d "$1" ] && [ "$(cat "$1/owner" 2> /dev/null)" = "$SUDO_UID" ] || refuse "$NO_RECORDING"
+}
+
+refuse_unless_started_by_this_worker() {
+    locate_calling_worker || refuse "$NO_RECORDING"
+    [ "$CALLING_WORKER" = "$(cat "$1/worker" 2> /dev/null)" ] || refuse "$NO_RECORDING"
+}
+
+refuse_unless_caller_directory() {
+    case $1 in
+        /*) ;;
+        *) refuse 'The workspace must be an absolute path.' ;;
+    esac
+    [ -d "$1" ] && [ "$(stat -L -c %u "$1")" = "$SUDO_UID" ] || refuse 'The workspace must be a directory of the calling account.'
+}
+
+prepare_state_root() {
+    [ -e "$STATE_ROOT" ] || mkdir -m 0711 "$STATE_ROOT"
+    [ -d "$STATE_ROOT" ] && [ ! -L "$STATE_ROOT" ] && [ "$(stat -c %u:%a "$STATE_ROOT")" = 0:711 ] ||
+        refuse 'The recorder is not installed correctly.'
+}
+
+recorders_running() {
+    recorded_process_running "$1/tcpdump" || recorded_process_running "$1/sensor"
+}
+
+halt_recorders() {
+    signal_recorded_process "$1/tcpdump" TERM
+    signal_recorded_process "$1/sensor" TERM
+    waited=0
+    while recorders_running "$1" && [ "$waited" -lt "$STOP_WAIT_TENTHS" ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    signal_recorded_process "$1/tcpdump" KILL
+    signal_recorded_process "$1/sensor" KILL
+}
+
+discard_recording() {
+    halt_recorders "$1"
+    rm -rf "$1"
+}
+
+recording_is_abandoned() {
+    if [ -f "$1/worker" ]; then
+        worker_still_alive "$1" && return 1
+        return 0
+    fi
+    [ -n "$(find "$1" -maxdepth 0 -mmin "+$ABANDONED_START_MINUTES")" ]
+}
+
+discard_abandoned_recordings() {
+    for recording in "$STATE_ROOT"/*; do
+        if [ -d "$recording" ] && recording_is_abandoned "$recording"; then
+            discard_recording "$recording"
+        fi
+    done
+}
+
+launch_tcpdump() {
+    setsid tcpdump --immediate-mode -i any -U -n -w - "$CAPTURE_FILTER" \
+        < /dev/null > "$1/machine.pcap" 2> "$1/tcpdump.log" &
+    process_record "$!" > "$1/tcpdump" || true
+}
+
+launch_sensor() {
+    setsid "$SENSOR" "$1/machine.json" "$2" - < /dev/null > "$1/sensor.out" 2> "$1/sensor.log" &
+    process_record "$!" > "$1/sensor" || true
+}
+
+launch_watcher() {
+    env -u SUDO_UID setsid "$RECORDER" watch "$1" < /dev/null > /dev/null 2>&1 &
+}
+
+capture_has_begun() {
+    recorded_process_running "$1/tcpdump" && [ -s "$1/machine.pcap" ]
+}
+
+sensor_announced_or_ended() {
+    grep -qx READY "$1/sensor.out" 2> /dev/null || ! recorded_process_running "$1/sensor"
+}
+
+abandon_unready_sensor() {
+    if recorded_process_running "$1/sensor" && ! grep -qx READY "$1/sensor.out" 2> /dev/null; then
+        signal_recorded_process "$1/sensor" KILL
+        rm -f "$1/sensor" "$1"/machine.json.*.tmp
+    fi
+}
+
+wait_for_recorders() {
+    waited=0
+    while [ "$waited" -lt "$START_WAIT_TENTHS" ]; do
+        recorded_process_running "$1/tcpdump" || return 1
+        if capture_has_begun "$1" && sensor_announced_or_ended "$1"; then
+            return 0
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    capture_has_begun "$1" || return 1
+    abandon_unready_sensor "$1"
+}
+
+keep_only_this_job() {
+    read -r worker_pid _ < "$1/worker"
+    python3 -I -S "$COLLECTOR" job-recording --machine-capture "$1/machine.pcap" --machine-processes "$1/machine.json" \
+        --worker-pid "$worker_pid" --scope "$2" --capture "$1/network.pcap" --processes "$1/processes.json" \
+        < /dev/null > /dev/null 2> "$1/collector.log" || refuse 'The recording could not be limited to this job.'
+}
+
+hand_over_to_caller() {
+    chmod 0400 "$@"
+    chown "$SUDO_UID:$SUDO_GID" "$@"
+}
+
+start_recording() {
+    require_uuid_id "$1"
+    require_sudo_caller
+    locate_calling_worker || refuse 'Recording starts only from a job of a runner of this account.'
+    refuse_unless_caller_directory "$2"
+    workspace=$(readlink -f "$2")
+    prepare_state_root
+    discard_abandoned_recordings
+    dir=$(recording_dir_of "$1")
+    mkdir "$dir" 2> /dev/null || refuse 'A recording with this id already exists.'
+    STARTING_DIR=$dir
+    echo "$SUDO_UID" > "$dir/owner"
+    echo "$CALLING_WORKER" > "$dir/worker"
+    scope_of_machine > "$dir/scope"
+    launch_tcpdump "$dir"
+    launch_sensor "$dir" "$workspace"
+    wait_for_recorders "$dir" || refuse 'The network recorder did not start.'
+    launch_watcher "$1"
+    STARTING_DIR=
+    echo READY
+}
+
+stop_recording() {
+    require_uuid_id "$1"
+    require_sudo_caller
+    dir=$(recording_dir_of "$1")
+    refuse_unless_owner "$dir"
+    refuse_unless_started_by_this_worker "$dir"
+    touch "$dir/stopped"
+    halt_recorders "$dir"
+    [ -f "$dir/machine.pcap" ] || refuse 'The network recording is missing.'
+    scope=$(scope_of_recording "$dir")
+    if [ -f "$dir/machine.json" ]; then
+        keep_only_this_job "$dir" "$scope"
+        hand_over_to_caller "$dir/network.pcap" "$dir/processes.json"
+    fi
+    rm -f "$dir"/machine.*
+    chmod 0711 "$dir"
+    echo "$scope"
+}
+
+remove_recording() {
+    require_uuid_id "$1"
+    require_sudo_caller
+    dir=$(recording_dir_of "$1")
+    refuse_unless_owner "$dir"
+    refuse_unless_started_by_this_worker "$dir"
+    discard_recording "$dir"
+}
+
+watch_recording() {
+    require_uuid_id "$1"
+    require_root_without_sudo
+    dir=$(recording_dir_of "$1")
+    while [ -d "$dir" ] && [ ! -e "$dir/stopped" ]; do
+        if ! worker_still_alive "$dir"; then
+            discard_recording "$dir"
+            return 0
+        fi
+        sleep "$WATCH_SECONDS"
+    done
+}
+
+purge_recordings() {
+    require_root_without_sudo
+    for recording in "$STATE_ROOT"/*; do
+        if [ -d "$recording" ]; then
+            discard_recording "$recording"
+        fi
+    done
+}
+
+main() {
+    trap finish EXIT
+    trap 'exit 1' HUP INT TERM
+    [ "$#" -ge 1 ] || refuse "$USAGE"
+    command=$1
+    shift
+    case "$command:$#" in
+        start:2) start_recording "$@" ;;
+        stop:1) stop_recording "$@" ;;
+        remove:1) remove_recording "$@" ;;
+        watch:1) watch_recording "$@" ;;
+        purge:0) purge_recordings ;;
+        *) refuse "$USAGE" ;;
+    esac
+}
+
+main "$@"
