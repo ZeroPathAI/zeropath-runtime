@@ -1,0 +1,15 @@
+name: ZeroPath runtime monitoring
+description: Record the network connections and changed files of this job and open the recording in ZeroPath.
+inputs:
+  zeropath-url:
+    description: URL of the ZeroPath instance that receives the recording
+    default: https://zeropath.com
+  job-id:
+    description: Check run ID of this job, which ties the recording to the job
+    default: ${{ job.check_run_id }}
+  command:
+    description: Moved to the collector action. Setting it stops the job with an error.
+runs:
+  using: node24
+  main: main.js
+  post: post.js
